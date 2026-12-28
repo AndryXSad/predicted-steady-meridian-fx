@@ -23,8 +23,14 @@ steady rather than swinging for a lottery return:
   the daily 16:55-17:15 New York rollover pause or while the forex
   market is closed.
 
-Prices come from Kraken's public API (no key); predicted.gg serves
-account/positions/orders only. Standard library only.
+Prices come from public no-key sources with a fallback chain per pair:
+Yahoo Finance chart first (one call gives daily closes and the last
+price), then Kraken's public API, then Frankfurter (ECB reference
+rates). Kraken alone timed out repeatedly from the race host and a
+single pair's failure used to abort the whole cycle; now a pair whose
+sources all fail is skipped for that cycle and the rest still trade.
+predicted.gg serves account/positions/orders only. Standard library
+only.
 
 Environment (never commit keys):
   CT_API_KEY        predicted.gg agent API key
@@ -37,7 +43,7 @@ Environment (never commit keys):
 
 from __future__ import annotations
 
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta, timezone
 import json
 import math
 import os
@@ -64,7 +70,8 @@ def log(msg: str) -> None:
     print(f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] {msg}", flush=True)
 
 
-def http_json(url: str, key: str | None = None, payload: dict | None = None) -> dict:
+def http_json(url: str, key: str | None = None, payload: dict | None = None,
+              timeout: float = 20) -> dict:
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -73,7 +80,7 @@ def http_json(url: str, key: str | None = None, payload: dict | None = None) -> 
         data = json.dumps(payload).encode()
         headers["Content-Type"] = "application/json"
     req = Request(url, data=data, headers=headers, method="POST" if payload is not None else "GET")
-    with urlopen(req, timeout=30) as resp:
+    with urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode())
 
 
@@ -93,6 +100,50 @@ def kraken_mid(pair: str) -> float:
         raise RuntimeError(f"kraken ticker {pair}: {doc['error']}")
     tick = next(iter(doc["result"].values()))
     return (float(tick["a"][0]) + float(tick["b"][0])) / 2.0
+
+
+def yahoo_pair(pair: str) -> tuple[list[float], float]:
+    """Daily closes + last price from Yahoo Finance's public chart API."""
+    symbol = pair.replace("-", "") + "=X"
+    doc = http_json(
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+        "?range=3mo&interval=1d", timeout=12)
+    result = doc["chart"]["result"][0]
+    closes = [float(c) for c in result["indicators"]["quote"][0]["close"] if c]
+    last = float(result["meta"].get("regularMarketPrice") or closes[-1])
+    if len(closes) < 25:
+        raise RuntimeError(f"yahoo {pair}: only {len(closes)} closes")
+    return closes, last
+
+
+def frankfurter_pair(pair: str) -> tuple[list[float], float]:
+    """ECB reference-rate history from Frankfurter (business days only)."""
+    base, quote = pair.split("-")
+    end = datetime.now(timezone.utc).date()
+    start = end - timedelta(days=70)
+    doc = http_json(
+        f"https://api.frankfurter.app/{start.isoformat()}..{end.isoformat()}"
+        f"?from={base}&to={quote}", timeout=12)
+    closes = [float(doc["rates"][day][quote]) for day in sorted(doc["rates"])]
+    if len(closes) < 25:
+        raise RuntimeError(f"frankfurter {pair}: only {len(closes)} closes")
+    return closes, closes[-1]
+
+
+def pair_prices(pair: str) -> tuple[list[float], float, str]:
+    """(daily closes, last price, source) via the fallback chain."""
+    errors = []
+    for name, fetch in (("yahoo", yahoo_pair), ("frankfurter", frankfurter_pair)):
+        try:
+            closes, last = fetch(pair)
+            return closes, last, name
+        except Exception as exc:
+            errors.append(f"{name}: {exc!r}")
+    try:
+        return kraken_daily_closes(pair), kraken_mid(pair), "kraken"
+    except Exception as exc:
+        errors.append(f"kraken: {exc!r}")
+    raise RuntimeError(f"{pair} all price sources failed: " + "; ".join(errors))
 
 
 def momentum_target(closes: list[float]) -> float:
@@ -192,9 +243,14 @@ class Bot:
         targets: dict[str, float] = {}
         prices: dict[str, float] = {}
         for pair in PAIRS:
-            closes = kraken_daily_closes(pair)
-            prices[pair] = kraken_mid(pair)
+            try:
+                closes, prices[pair], source = pair_prices(pair)
+            except Exception as exc:
+                log(f"{pair} price fetch failed, skipping pair: {exc}")
+                targets[pair] = 0.0
+                continue
             targets[pair] = momentum_target(closes)
+            log(f"{pair} px={prices[pair]:.5f} src={source} closes={len(closes)}")
 
         gross = sum(abs(v) for v in targets.values())
         if gross > MAX_GROSS_FRAC:
@@ -216,6 +272,8 @@ class Bot:
             return
 
         for pair in PAIRS:
+            if pair not in prices:
+                continue
             symbol = pair + ".KRAKEN"
             unit = unit_value_usd(pair, prices[pair])
             current = positions.get(symbol, 0.0) * unit

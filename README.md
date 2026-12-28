@@ -12,6 +12,11 @@ volatility-normalised 5-day / 20-day momentum signal, small per-pair notionals
 guards, and reduced exposure over the New Year closure — sized for steady
 risk-adjusted return under MPPM (gamma = 10) rather than lottery variance.
 
+Prices come from a public no-key fallback chain per pair (Yahoo Finance
+chart, then Frankfurter/ECB reference rates, then Kraken), so one slow
+or unreachable source no longer aborts a trading cycle; a pair whose
+sources all fail is skipped for that cycle while the rest still trade.
+
 `main.py` is the sandbox entrypoint (copies `PREDICTED.json` to the output
 directory), `bind.py` writes the bind-by-receipt `PREDICTED.json`, and `bot.py`
 is the live trading bot. Python 3 standard library only; no secrets in the repo.
